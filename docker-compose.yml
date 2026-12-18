@@ -23,9 +23,15 @@ services:
       DEMO_MODE: ${DEMO_MODE:-false}
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
       HINDSIGHT_URL: ${HINDSIGHT_URL:-}
+      HINDSIGHT_ENABLED: ${HINDSIGHT_ENABLED:-false}
       HINDSIGHT_API_KEY: ${HINDSIGHT_API_KEY:-}
       HINDSIGHT_BANK_ID: ${HINDSIGHT_BANK_ID:-dejaops-incidents}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      LLM_PROVIDER: ${LLM_PROVIDER:-disabled}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:

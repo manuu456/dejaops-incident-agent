@@ -1,0 +1,6 @@
+{
+  "E07": {
+    "db_pool_exhaustion": {"status": "supports", "observation": "Slow quote writes waited for a connection while all application pool slots were leased. SQL execution stayed fast once a connection was acquired."},
+    "origin_database_saturation": {"status": "weakens", "observation": "Database CPU, I/O and SQL execution latency stayed near baseline during the same window."}
+  }
+}

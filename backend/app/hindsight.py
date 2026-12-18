@@ -7,7 +7,7 @@ from .config import get_settings
 class HindsightClient:
     async def recall(self, service: str, symptoms: str) -> list[dict]:
         settings = get_settings()
-        if not settings.hindsight_url or not settings.hindsight_api_key:
+        if not settings.hindsight_enabled or not settings.hindsight_url or not settings.hindsight_api_key:
             return []
         bank_id = quote(settings.hindsight_bank_id, safe="")
         async with httpx.AsyncClient(timeout=15) as client:
@@ -35,10 +35,10 @@ class HindsightClient:
                 })
             return memories
 
-    async def retain(self, incident_id: str, service: str, narrative: str) -> None:
+    async def retain(self, incident_id: str, service: str, narrative: str, document_id: str | None = None) -> None:
         settings = get_settings()
-        if not settings.hindsight_url or not settings.hindsight_api_key:
-            return
+        if not settings.hindsight_enabled or not settings.hindsight_url or not settings.hindsight_api_key:
+            raise RuntimeError("Hindsight delivery is disabled or not configured")
         bank_id = quote(settings.hindsight_bank_id, safe="")
         async with httpx.AsyncClient(timeout=15) as client:
             response = await client.post(
@@ -49,7 +49,7 @@ class HindsightClient:
                     "items": [{
                         "content": narrative,
                         "context": "confirmed incident resolution",
-                        "document_id": incident_id,
+                        "document_id": document_id or incident_id,
                         "tags": ["domain:incident-response", f"incident:{incident_id}", f"service:{service}"],
                         "metadata": {"incident_id": incident_id, "service": service},
                     }],

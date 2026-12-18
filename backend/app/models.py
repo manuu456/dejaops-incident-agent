@@ -85,3 +85,18 @@ class AgentStep(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     incident: Mapped["Incident"] = relationship(back_populates="agent_steps")
+
+
+class MemoryDelivery(Base):
+    __tablename__ = "memory_deliveries"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    incident_id: Mapped[str] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[str] = mapped_column(String(128), unique=True)
+    display_id: Mapped[str] = mapped_column(String(32))
+    service: Mapped[str] = mapped_column(String(128))
+    narrative: Mapped[str] = mapped_column(Text)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    available_at: Mapped[datetime] = mapped_column(DateTime(), default=datetime.utcnow, index=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    lease_id: Mapped[str | None] = mapped_column(String(36), nullable=True)

@@ -1,0 +1,49 @@
+{
+  "E01": {
+    "db_pool_exhaustion": {"status": "supports", "observation": "24/24 connections leased and 51 acquisition waiters while SQL execution times stayed flat."},
+    "redis_memory_pressure": {"status": "weakens", "observation": "Redis stayed below its memory ceiling without an eviction spike."}
+  },
+  "E02": {
+    "redis_memory_pressure": {"status": "supports", "observation": "Redis reached its memory ceiling and evictions rose before the cache-hit decline."},
+    "db_pool_exhaustion": {"status": "weakens", "observation": "Connection acquisition stayed at baseline during the affected window."}
+  },
+  "E03": {
+    "worker_saturation": {"status": "supports", "observation": "Long exports occupied all 12 renderer slots as queue wait grew and dependency time stayed flat."},
+    "redis_memory_pressure": {"status": "weakens", "observation": "The Redis alert did not overlap eviction or cache-hit changes on affected instances."}
+  },
+  "E04": {
+    "service_dependency_failure": {"status": "supports", "observation": "An independent address-validation probe returned the same 503s as the failing request traces."},
+    "db_pool_exhaustion": {"status": "weakens", "observation": "Pool acquisition was normal in both regions during the failures."}
+  },
+  "E05": {
+    "resource_exhaustion": {"status": "supports", "observation": "The failing temporary mount had zero free inodes despite free bytes."},
+    "service_dependency_failure": {"status": "weakens", "observation": "Dependency timings stayed normal up to the failed local file creation."}
+  },
+  "E06": {
+    "configuration_error": {"status": "supports", "observation": "Failing pods used the sandbox endpoint, while healthy pods used the production endpoint."},
+    "service_dependency_failure": {"status": "weakens", "observation": "Independent probes against the intended production endpoint stayed healthy."}
+  },
+  "E07": {
+    "service_dependency_failure": {"status": "weakens", "observation": "Upstream probes stayed healthy."},
+    "resource_exhaustion": {"status": "weakens", "observation": "Affected instances had CPU, memory and filesystem headroom."},
+    "configuration_error": {"status": "weakens", "observation": "Effective settings matched healthy instances."}
+  },
+  "E08": {
+    "redis_memory_pressure": {"status": "unknown", "observation": "The cache dashboard still lacked memory and eviction counters during the first follow-up."}
+  },
+  "E09": {
+    "worker_saturation": {"status": "supports", "observation": "All executor slots were occupied and queue wait rose with stable downstream timing."},
+    "service_dependency_failure": {"status": "weakens", "observation": "The upstream latency and error rates stayed at baseline."}
+  },
+  "E10": {
+    "service_dependency_failure": {"status": "supports", "observation": "An independent probe reproduced the validation failures across regions."},
+    "configuration_error": {"status": "weakens", "observation": "Failing and healthy clients used the same effective upstream endpoint."}
+  },
+  "E11": {
+    "resource_exhaustion": {"status": "supports", "observation": "Affected temporary volumes had zero free inodes with available disk bytes."}
+  },
+  "E12": {
+    "configuration_error": {"status": "supports", "observation": "Only the delayed segment routed to a retired topic."},
+    "service_dependency_failure": {"status": "weakens", "observation": "Carrier health stayed normal for the affected delivery window."}
+  }
+}

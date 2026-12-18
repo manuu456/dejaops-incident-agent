@@ -8,6 +8,8 @@ from conftest import ORIGIN, PASSWORD
 
 @pytest.mark.parametrize(("method", "path"), [
     ("get", "/incidents"),
+    ("get", "/incidents/summary"),
+    ("get", "/incidents/INC-3001"),
     ("get", "/incidents/INC-3001/diagnosis"),
     ("post", "/incidents"),
     ("post", "/incidents/INC-3001/diagnose"),
@@ -27,12 +29,23 @@ def test_login_session_and_logout(client, login):
     assert "password" not in response.json()
     assert client.get("/auth/me").json() == response.json()
     assert client.get("/incidents").status_code == 200
+    assert all("logs" not in incident for incident in client.get("/incidents").json())
     session_cookies = list(client.cookies.jar)
     assert client.post("/auth/logout").status_code == 204
     assert client.get("/auth/me").status_code == 401
     for session_cookie in session_cookies:
         client.cookies.jar.set_cookie(session_cookie)
     assert client.get("/auth/me").status_code == 401
+
+
+def test_readiness_probe(client):
+    assert client.get("/ready").json() == {"status": "ready"}
+
+
+def test_readiness_fails_when_versioned_schema_is_missing(client, monkeypatch):
+    from backend.app.config import get_settings
+    monkeypatch.setattr(get_settings(), "schema_auto_create", False)
+    assert client.get("/ready").status_code == 503
 
 
 def test_invalid_login_returns_unauthorized(client):

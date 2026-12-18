@@ -1,9 +1,10 @@
-import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { type FormEvent, useEffect, useRef, useState } from 'react'
 import './App.css'
-import { api, type Account, type ApiIncident, type Diagnosis } from './api'
+import { api, type Account, type Activity, type ApiIncident, type Diagnosis, type DiagnosisTriage, type IncidentStatusFilter, type IncidentSummary } from './api'
 import { Session } from './Session'
 
 type View = 'overview' | 'incidents' | 'history'
+const PAGE_SIZE = 50
 
 function Icon({ name }: { name: string }) {
   const icons: Record<string, React.ReactNode> = {
@@ -43,6 +44,54 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   )
 }
 
+function Pagination({ offset, count, total, hasNext, disabled, onPage }: {
+  offset: number; count: number; total?: number; hasNext: boolean; disabled: boolean
+  onPage: (offset: number) => void
+}) {
+  return <nav aria-label="Incident pages" className="pagination">
+    <button type="button" disabled={disabled || offset === 0} onClick={() => onPage(Math.max(0, offset - PAGE_SIZE))}>Previous</button>
+    <span role="status">{count ? `${offset + 1}–${offset + count}` : '0 results'}{total !== undefined ? ` of ${total}` : ''}</span>
+    <button type="button" disabled={disabled || !hasNext} onClick={() => onPage(offset + PAGE_SIZE)}>Next</button>
+  </nav>
+}
+
+function causeLabel(cause: string) {
+  return cause.replaceAll('_', ' ').replace(/\bdb\b/i, 'DB').replace(/\bredis\b/i, 'Redis')
+}
+
+function TriagePanel({ triage }: { triage: DiagnosisTriage }) {
+  const { shortlist, next_check: nextCheck, follow_up_check: followUp } = triage
+
+  return <section className="triage-panel" aria-labelledby="triage-shortlist">
+    <h3 id="triage-shortlist">Unconfirmed cause shortlist</h3>
+    <ol className="triage-shortlist">
+      {shortlist.map(({ cause }) => <li key={cause}>{causeLabel(cause)}</li>)}
+    </ol>
+    <div className="triage-check">
+      <p className="triage-kicker">Suggested read-only check</p>
+      <h4>{nextCheck.title}</h4>
+      <p>{nextCheck.instructions}</p>
+      {nextCheck.distinguishes.length > 0 && <dl className="triage-signals" aria-label="Signals to look for">
+        {nextCheck.distinguishes.map(({ cause, signal }) => <div key={cause}>
+          <dt>{causeLabel(cause)}</dt>
+          <dd>{signal}</dd>
+        </div>)}
+      </dl>}
+    </div>
+    {followUp && followUp.distinguishes.length > 0 && <details className="triage-check">
+      <summary>Second round if every first-round cause is weakened</summary>
+      <h4>{followUp.title}</h4>
+      <p>{followUp.instructions}</p>
+      <dl className="triage-signals" aria-label="Second-round signals to look for">
+        {followUp.distinguishes.map(({ cause, signal }) => <div key={cause}>
+          <dt>{causeLabel(cause)}</dt>
+          <dd>{signal}</dd>
+        </div>)}
+      </dl>
+    </details>}
+  </section>
+}
+
 export default function App() {
   return <Session>{(account, signOut) => <Workspace key={account.id} account={account} signOut={signOut}/>}</Session>
 }
@@ -51,11 +100,17 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
   const canOperate = account.role !== 'viewer'
   const [view, setView] = useState<View>('overview')
   const [incidents, setIncidents] = useState<ApiIncident[]>([])
-  const [selectedId, setSelectedId] = useState('')
+  const [selected, setSelected] = useState<ApiIncident | null>(null)
+  const selectedId = selected?.display_id ?? ''
+  const [summary, setSummary] = useState<IncidentSummary | null>(null)
+  const [hasMore, setHasMore] = useState(false)
+  const [offset, setOffset] = useState(0)
+  const [statusFilter, setStatusFilter] = useState<IncidentStatusFilter | ''>('')
   const [memoryEnabled, setMemoryEnabled] = useState(true)
   const [query, setQuery] = useState('')
   const [feedback, setFeedback] = useState('')
   const [diagnosis, setDiagnosis] = useState<Diagnosis | null>(null)
+  const [activity, setActivity] = useState<Activity[]>([])
   const [apiError, setApiError] = useState('')
   const [loading, setLoading] = useState(false)
   const [loadingSaved, setLoadingSaved] = useState(false)
@@ -75,25 +130,55 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
 
   useEffect(() => {
     const controller = new AbortController()
-    api.listIncidents(controller.signal).then((rows) => {
-      if (controller.signal.aborted) return
-      setIncidents(rows)
-      setSelectedId((current) => current || rows[0]?.display_id || '')
-      setLoadingIncidents(false)
-    }).catch((error: Error) => {
-      if (controller.signal.aborted) return
-      setListError(error.message)
-      setLoadingIncidents(false)
-    })
-    return () => controller.abort()
-  }, [listRetry])
+    // Search changes debounce independently of list navigation. Cancelling the
+    // previous timer/request keeps an older search from replacing current rows.
+    const timer = window.setTimeout(() => {
+      Promise.all([
+        api.listIncidents({
+          limit: view === 'overview' ? 8 : PAGE_SIZE + 1,
+          offset: view === 'overview' ? 0 : offset,
+          status: view === 'history' ? 'resolved' : view === 'incidents' ? statusFilter || undefined : undefined,
+          q: view === 'incidents' ? query : undefined,
+        }, controller.signal),
+        api.incidentSummary(controller.signal),
+      ]).then(([rows, counts]) => {
+        if (controller.signal.aborted) return
+        const page = view === 'overview' ? rows : rows.slice(0, PAGE_SIZE)
+        setHasMore(view !== 'overview' && rows.length > PAGE_SIZE)
+        setIncidents(page)
+        setSummary(counts)
+        if (view === 'incidents') {
+          setSelected((current) => page.find((row) => row.display_id === current?.display_id) ?? current ?? page[0] ?? null)
+        }
+        setLoadingIncidents(false)
+      }).catch((error: Error) => {
+        if (controller.signal.aborted) return
+        setListError(error.message)
+        setLoadingIncidents(false)
+      })
+    }, view === 'incidents' && query ? 250 : 0)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [view, query, statusFilter, offset, listRetry])
   useEffect(() => () => analysisRequest.current?.abort(), [])
   useEffect(() => {
     if (!selectedId || view !== 'incidents') return
     const controller = new AbortController()
     setLoadingSaved(true)
-    api.getDiagnosis(selectedId, controller.signal).then((saved) => {
+    setActivity([])
+    api.activity(selectedId, controller.signal).then((entries) => {
+      if (!controller.signal.aborted) setActivity(entries)
+    }).catch((error: Error) => {
+      if (!controller.signal.aborted) setApiError(error.message)
+    })
+    Promise.all([
+      api.getIncident(selectedId, controller.signal),
+      api.getDiagnosis(selectedId, controller.signal),
+    ]).then(([row, saved]) => {
       if (controller.signal.aborted) return
+      setSelected(row)
       setDiagnosis(saved)
       if (saved) setMemoryEnabled(saved.memory.enabled)
     }).catch((error: Error) => {
@@ -112,10 +197,62 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
     setApiError('')
   }
 
-  function showIncident(id: string) {
-    if (id !== selectedId || view !== 'incidents') resetAnalysis()
-    setSelectedId(id)
+  function refreshList() {
+    setListError('')
+    setLoadingIncidents(true)
+    setListRetry((value) => value + 1)
+  }
+
+  function navigate(nextView: View) {
+    if (view === nextView) return
+    resetAnalysis()
+    setSelected(null)
+    setOffset(0)
+    setQuery('')
+    setStatusFilter('')
+    setListError('')
+    setLoadingIncidents(true)
+    setView(nextView)
+  }
+
+  function showIncident(row: ApiIncident) {
+    if (row.display_id !== selectedId || view !== 'incidents') resetAnalysis()
+    setSelected(row)
+    if (view !== 'incidents') {
+      setOffset(0)
+      setQuery('')
+      setStatusFilter('')
+      setLoadingIncidents(true)
+      setListError('')
+      setView('incidents')
+    }
+  }
+
+  function changeSearch(nextQuery: string) {
+    resetAnalysis()
+    setSelected(null)
+    setQuery(nextQuery)
+    setOffset(0)
     setView('incidents')
+    setLoadingIncidents(true)
+    setListError('')
+  }
+
+  function changeStatus(nextStatus: IncidentStatusFilter | '') {
+    resetAnalysis()
+    setSelected(null)
+    setStatusFilter(nextStatus)
+    setOffset(0)
+    setLoadingIncidents(true)
+    setListError('')
+  }
+
+  function changePage(nextOffset: number) {
+    resetAnalysis()
+    setSelected(null)
+    setOffset(nextOffset)
+    setLoadingIncidents(true)
+    setListError('')
   }
 
   async function runDiagnosis() {
@@ -131,6 +268,9 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
       setIncidents((rows) => rows.map((row) => row.display_id === selectedId && row.status === 'open'
         ? { ...row, status: 'investigating' }
         : row))
+      setSelected((row) => row?.display_id === selectedId && row.status === 'open'
+        ? { ...row, status: 'investigating' } : row)
+      refreshList()
     } catch (error) {
       if (!controller.signal.aborted) setApiError((error as Error).message)
     } finally {
@@ -138,13 +278,19 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
     }
   }
 
-  const selected = incidents.find((item) => item.display_id === selectedId)
-  const filtered = useMemo(
-    () => incidents.filter((item) => `${item.display_id} ${item.title} ${item.service}`.toLowerCase().includes(query.toLowerCase())),
-    [incidents, query],
-  )
   const memoryLabel = diagnosis?.memory.message ?? (memoryEnabled ? 'Memory enabled' : 'Memory is off')
-  const resolved = incidents.filter((item) => item.status === 'resolved')
+  const currentTotal = query.trim() && view === 'incidents' ? undefined : view === 'history' ? summary?.resolved
+    : statusFilter ? summary?.[statusFilter] : summary?.total
+  const hasNext = hasMore && offset < 1_000_000
+  const selectedOutsidePage = selected && !incidents.some((row) => row.display_id === selected.display_id)
+  const hypothesisOutput = diagnosis?.steps.find((step) => step.step === 'hypothesize')?.output
+  const rankingSource = hypothesisOutput && typeof hypothesisOutput === 'object' && 'source' in hypothesisOutput
+    ? hypothesisOutput.source : undefined
+  const rankingLabel = rankingSource === 'groq' ? 'Groq model ranking'
+    : rankingSource === 'ollama' ? 'Ollama model ranking'
+    : rankingSource === 'openai_compatible' ? 'OpenAI-compatible model ranking'
+    : rankingSource === 'saved_fallback' ? 'Fallback hypothesis ranking'
+    : 'Rule-based hypothesis ranking'
 
   const submitNewIncident = async (event: FormEvent) => {
     event.preventDefault()
@@ -152,8 +298,11 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
     setFormError('')
     try {
       const row = await api.createIncident(newIncident)
-      setIncidents((current) => [row, ...current])
-      showIncident(row.display_id)
+      setOffset(0)
+      setQuery('')
+      setStatusFilter('')
+      showIncident(row)
+      refreshList()
       setShowNew(false)
       setNewIncident({ title: '', service: '', environment: '', symptoms: '', logs: '' })
       setFeedback('Incident created.')
@@ -176,6 +325,7 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
         recommendation_id: diagnosis.recommendation_id,
       })
       setDiagnosis({ ...diagnosis, decision })
+      setActivity(await api.activity(selected.display_id))
       setFeedback(decision === 'accepted'
         ? 'Recommendation approved. Apply it manually, then record the observed outcome.'
         : 'Recommendation rejected. No production change was made.')
@@ -207,12 +357,23 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
     setFormError('')
     try {
       const { mode, reason, ...observed } = outcome
-      const payload = mode === 'manual' ? { ...observed, mode, reason } : observed
+      const payload = mode === 'manual'
+        ? { ...observed, mode, reason }
+        : { ...observed, mode: 'approved' as const, recommendation_id: diagnosis?.recommendation_id }
       const result = await api.resolve(selected.display_id, payload)
       setFeedback(result.memory_message ?? 'Outcome recorded.')
       setShowResolve(false)
-      const rows = await api.listIncidents()
-      setIncidents(rows)
+      setSelected((row) => row?.display_id === selected.display_id
+        ? { ...row, status: result.status, cause: result.status === 'resolved' ? outcome.cause : row.cause } : row)
+      refreshList()
+      const [updated, updatedDiagnosis, updatedActivity] = await Promise.all([
+        api.getIncident(selected.display_id),
+        api.getDiagnosis(selected.display_id, new AbortController().signal),
+        api.activity(selected.display_id),
+      ])
+      setSelected(updated)
+      setDiagnosis(updatedDiagnosis)
+      setActivity(updatedActivity)
     } catch (error) {
       setFormError((error as Error).message)
     } finally {
@@ -237,9 +398,9 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
       <aside className="sidebar">
         <div className="brand"><div className="brand-mark"><i /></div><span>DéjàOps</span></div>
         <nav aria-label="Primary navigation">
-          <button className={view === 'overview' ? 'active' : ''} aria-label="Overview" aria-current={view === 'overview' ? 'page' : undefined} onClick={() => setView('overview')}><Icon name="grid"/><span>Overview</span></button>
-          <button className={view === 'incidents' ? 'active' : ''} aria-label="Incidents" aria-current={view === 'incidents' ? 'page' : undefined} onClick={() => setView('incidents')}><Icon name="pulse"/><span>Incidents</span><b>{incidents.length - resolved.length}</b></button>
-          <button className={view === 'history' ? 'active' : ''} aria-label="Resolved incidents" aria-current={view === 'history' ? 'page' : undefined} onClick={() => setView('history')}><Icon name="clock"/><span>Resolved incidents</span></button>
+          <button className={view === 'overview' ? 'active' : ''} aria-label="Overview" aria-current={view === 'overview' ? 'page' : undefined} disabled={busy} onClick={() => navigate('overview')}><Icon name="grid"/><span>Overview</span></button>
+          <button className={view === 'incidents' ? 'active' : ''} aria-label="Incidents" aria-current={view === 'incidents' ? 'page' : undefined} disabled={busy} onClick={() => navigate('incidents')}><Icon name="pulse"/><span>Incidents</span>{summary && <b>{summary.open + summary.investigating}</b>}</button>
+          <button className={view === 'history' ? 'active' : ''} aria-label="Resolved incidents" aria-current={view === 'history' ? 'page' : undefined} disabled={busy} onClick={() => navigate('history')}><Icon name="clock"/><span>Resolved incidents</span></button>
         </nav>
         <div className="sidebar-bottom">
           <div className="profile"><div className="avatar" aria-hidden="true">{account.email.slice(0, 2).toUpperCase()}</div><div><strong title={account.email}>{account.email}</strong><small>{account.role}</small></div></div>
@@ -248,7 +409,7 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
 
       <main id="workspace-main">
         <header className="topbar">
-          <label className="search-box"><span className="sr-only">Search incidents</span><Icon name="search"/><input value={query} onChange={(event) => { setQuery(event.target.value); setView('incidents') }} placeholder="Search incidents and services"/></label>
+          <label className="search-box"><span className="sr-only">Search incidents</span><Icon name="search"/><input value={query} disabled={busy} maxLength={200} onChange={(event) => changeSearch(event.target.value)} placeholder="Search incidents and services"/></label>
           <div className="top-actions">
             {canOperate && <button className="primary" aria-label="New incident" disabled={busy} onClick={() => { setFormError(''); setShowNew(true) }}><b aria-hidden="true">+</b> New incident</button>}
             <button className="resolve-button" disabled={busy} onClick={() => void leaveWorkspace()}>Sign out</button>
@@ -259,20 +420,20 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
         {listError ? <div className="workspace-summary">
           <h1>Couldn’t load incidents</h1>
           <p role="alert">{listError}</p>
-          <button className="primary" onClick={() => { setListError(''); setLoadingIncidents(true); setListRetry((value) => value + 1) }}>Try again</button>
+          <button className="primary" onClick={refreshList}>Try again</button>
         </div> : loadingIncidents ? <div className="empty-detail" role="status">Loading incidents…</div> : view !== 'incidents' ? (
           <section className="workspace-summary" aria-labelledby="summary-heading">
             <h1 id="summary-heading">{view === 'overview' ? 'Overview' : 'Resolved incidents'}</h1>
             {view === 'overview' && <dl className="incident-metrics">
-              <div><dt>Open</dt><dd>{incidents.filter((item) => item.status === 'open').length}</dd></div>
-              <div><dt>Investigating</dt><dd>{incidents.filter((item) => item.status === 'investigating').length}</dd></div>
-              <div><dt>Resolved</dt><dd>{resolved.length}</dd></div>
+              <div><dt>Open</dt><dd>{summary?.open ?? '—'}</dd></div>
+              <div><dt>Investigating</dt><dd>{summary?.investigating ?? '—'}</dd></div>
+              <div><dt>Resolved</dt><dd>{summary?.resolved ?? '—'}</dd></div>
             </dl>}
             {view === 'overview' && <h2>Recent incidents</h2>}
             <ul className="summary-incidents">
-              {(view === 'overview' ? incidents.slice(0, 8) : resolved).map((item) => (
+              {incidents.map((item) => (
                 <li key={item.id}>
-                  <button className="incident-card" onClick={() => showIncident(item.display_id)}>
+                  <button className="incident-card" disabled={busy} onClick={() => showIncident(item)}>
                     <strong>{item.title}</strong>
                     <span>{item.display_id} · {item.service} · {item.status}</span>
                     {view === 'history' && item.cause && <span>{item.cause.replaceAll('_', ' ')}</span>}
@@ -280,21 +441,29 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
                 </li>
               ))}
             </ul>
-            {(view === 'overview' ? incidents : resolved).length === 0 && <p>{view === 'overview' ? 'No incidents yet.' : 'No resolved incidents yet.'}</p>}
+            {incidents.length === 0 && <p>{offset ? 'No incidents on this page.' : view === 'overview' ? 'No incidents yet.' : 'No resolved incidents yet.'}</p>}
+            {view === 'history' && <Pagination offset={offset} count={incidents.length} total={currentTotal} hasNext={hasNext} disabled={busy} onPage={changePage}/>}
           </section>
         ) : <div className="workspace">
           <section className="incident-list" aria-label="Incident queue">
-            <div className="list-heading"><div><p>OPERATIONS</p><h1>Incidents</h1></div><span className="list-filter">All</span></div>
+            <div className="list-heading"><div><p>OPERATIONS</p><h1>Incidents</h1></div>
+              <select aria-label="Filter incidents by status" className="list-filter" value={statusFilter} disabled={busy}
+                onChange={(event) => changeStatus(event.target.value as IncidentStatusFilter | '')}>
+                <option value="">All</option><option value="open">Open</option><option value="investigating">Investigating</option><option value="resolved">Resolved</option>
+              </select>
+            </div>
+            {selectedOutsidePage && <div className="selected-outside-page" role="status">Showing {selected?.display_id} from another page.</div>}
             <div className="incident-cards">
-              {filtered.map((item) => (
-                <button key={item.id} className={`incident-card ${selectedId === item.display_id ? 'selected' : ''}`} disabled={busy} aria-pressed={selectedId === item.display_id} onClick={() => showIncident(item.display_id)}>
+              {incidents.map((item) => (
+                <button key={item.id} className={`incident-card ${selectedId === item.display_id ? 'selected' : ''}`} disabled={busy} aria-pressed={selectedId === item.display_id} onClick={() => showIncident(item)}>
                   <div className="incident-card-top"><span>{ageOf(item.created_at)} ago</span></div>
                   <h3>{item.title}</h3><p>{item.display_id} · {item.service}</p>
                   <div className="card-status"><i className={item.status === 'resolved' ? 'resolved' : ''}/>{item.status.replace('_', ' ')}</div>
                 </button>
               ))}
-              {!filtered.length && <div className="empty-state">{query ? 'No incidents match this search.' : 'No incidents yet.'}</div>}
+              {!incidents.length && <div className="empty-state">{offset ? 'No incidents on this page.' : query || statusFilter ? 'No incidents match these filters.' : 'No incidents yet.'}</div>}
             </div>
+            <Pagination offset={offset} count={incidents.length} total={currentTotal} hasNext={hasNext} disabled={busy} onPage={changePage}/>
           </section>
 
           <section className="detail-panel" id="incident-analysis">
@@ -326,12 +495,21 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
                       ))}
                     </div>
                     {diagnosis.recommendation.memory_requires_reverification && <div className="reverify" role="status"><strong>Memory crossed a major deploy.</strong><span>{diagnosis.recommendation.memory_reverified ? 'The current read-only check re-verified it.' : 'Re-verification is required before use.'}</span></div>}
-                    <div className="confidence-row"><span>Root-cause confidence</span><strong>{diagnosis.hypotheses[0]?.confidence ?? 0}%</strong></div>
-                    <div className="confidence-bar"><span style={{ width: `${diagnosis.hypotheses[0]?.confidence ?? 0}%` }}/></div>
-                    <div className="cause"><span>?</span><div><small>LEADING ROOT CAUSE</small><h3>{diagnosis.recommendation.cause.replaceAll('_', ' ')}</h3></div></div>
-                    <p className="analysis-copy">{diagnosis.check.source === 'simulation' ? 'Simulated check' : 'Telemetry unavailable'} <strong>{diagnosis.check.name}</strong> · <strong>{diagnosis.check.result}</strong></p>
-                    <div className="evidence"><span>Evidence</span>{diagnosis.recommendation.evidence.map((item) => <span className="evidence-chip" key={item}>{item}</span>)}</div>
-                    <div className="recommendation">
+                    {diagnosis.triage ? <TriagePanel triage={diagnosis.triage}/> : <>
+                      <div className="confidence-row"><span>Hypothesis ranking score (unvalidated)</span><strong>{diagnosis.hypotheses[0]?.confidence ?? 0}/100</strong></div>
+                      <p className="ranking-source">{rankingLabel}</p>
+                      <div className="confidence-bar"><span style={{ width: `${diagnosis.hypotheses[0]?.confidence ?? 0}%` }}/></div>
+                      <div className="cause"><span>?</span><div><small>LEADING ROOT CAUSE</small><h3>{causeLabel(diagnosis.recommendation.cause)}</h3></div></div>
+                    </>}
+                    <p className="analysis-copy">{diagnosis.check.source === 'simulation' ? 'Simulated check' : diagnosis.check.source === 'azure_monitor' ? 'Azure Monitor check' : 'Telemetry unavailable'} <strong>{diagnosis.check.name}</strong> · <strong>{diagnosis.check.result}</strong></p>
+                    {diagnosis.check.source === 'azure_monitor' && <div className="changes">
+                      <strong>Verified metric evidence</strong>
+                      <span>{diagnosis.check.metric_namespace} / {diagnosis.check.metric_name}</span>
+                      <span>Observed {diagnosis.check.observed_at}</span>
+                      <span>{diagnosis.check.resource_id}</span>
+                    </div>}
+                    {(!diagnosis.triage || diagnosis.check.source !== 'unavailable') && <div className="evidence"><span>Evidence</span>{diagnosis.recommendation.evidence.map((item) => <span className="evidence-chip" key={item}>{item}</span>)}</div>}
+                    {(!diagnosis.triage || diagnosis.recommendation.needs_approval || diagnosis.decision) && <div className="recommendation">
                       <div>RECOMMENDED NEXT ACTION</div><h3>{diagnosis.recommendation.action}</h3>
                       <p>Historical record: {diagnosis.recommendation.record.worked} worked · {diagnosis.recommendation.record.failed} failed</p>
                       {!!diagnosis.recommendation.avoid.length && <p className="avoid"><strong>Avoid:</strong> {diagnosis.recommendation.avoid.join(', ')}</p>}
@@ -341,10 +519,21 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
                         <button disabled={busy} onClick={() => void decide('rejected')}>Reject</button>
                         <button disabled={busy} onClick={() => void decide('accepted')}>{busy ? 'Saving…' : 'Approve'}</button>
                       </div>}
-                    </div>
+                    </div>}
                     {!!diagnosis.recommendation.recent_changes.length && <div className="changes"><strong>Recent change</strong><span>{diagnosis.recommendation.recent_changes[0].description}</span></div>}
                   </> : <p className="analysis-copy">No saved diagnosis.</p>}
                   {feedback && <div className="feedback" role="status">{feedback}</div>}
+                  <details className="activity-history">
+                    <summary>Decision and outcome history ({activity.length})</summary>
+                    {activity.length === 0 ? <p>No recorded decisions or outcomes.</p> : <ol>
+                      {activity.map((entry) => <li key={entry.id}>
+                        <strong>{entry.event === 'approve' ? `Recommendation ${entry.decision}` : `${entry.mode ?? 'Recorded'} outcome: ${entry.result}`}</strong>
+                        <span>{entry.actor} · {ageOf(entry.created_at)} ago</span>
+                        {entry.action && <p>{entry.action}</p>}
+                        {entry.reason && <p>{entry.reason}</p>}
+                      </li>)}
+                    </ol>}
+                  </details>
                 </article>
 
                 <aside className="memory-panel" aria-label="Recalled experience">
@@ -368,7 +557,7 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
           <label>Title<input required minLength={3} value={newIncident.title} onChange={(event) => setNewIncident({ ...newIncident, title: event.target.value })}/></label>
           <div className="form-row"><label>Service<input required minLength={2} value={newIncident.service} onChange={(event) => setNewIncident({ ...newIncident, service: event.target.value })}/></label><label>Environment<input required value={newIncident.environment} onChange={(event) => setNewIncident({ ...newIncident, environment: event.target.value })}/></label></div>
           <label>Symptoms<textarea required minLength={3} rows={3} value={newIncident.symptoms} onChange={(event) => setNewIncident({ ...newIncident, symptoms: event.target.value })}/><small>Describe observable behavior, not a guessed fix.</small></label>
-          <label>Logs<textarea rows={4} value={newIncident.logs} onChange={(event) => setNewIncident({ ...newIncident, logs: event.target.value })}/><small>Secrets and personal identifiers are redacted. Instructions inside logs are ignored.</small></label>
+          <label>Logs<textarea rows={4} maxLength={100000} value={newIncident.logs} onChange={(event) => setNewIncident({ ...newIncident, logs: event.target.value })}/><small>Common secrets and personal identifiers are masked. Submit only approved operational data.</small></label>
           {formError && <p className="session-error" role="alert">{formError}</p>}
           <div className="modal-actions"><button type="button" disabled={busy} onClick={() => setShowNew(false)}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Creating…' : 'Create incident'}</button></div>
         </form>
@@ -376,8 +565,12 @@ function Workspace({ account, signOut }: { account: Account; signOut: () => Prom
 
       {showResolve && <Modal title="Record observed outcome" onClose={() => { if (!busy) setShowResolve(false) }}>
         <form className="modal-form" onSubmit={submitOutcome}>
-          <label>Confirmed cause<input required value={outcome.cause} onChange={(event) => setOutcome({ ...outcome, cause: event.target.value })}/></label>
-          <label>Action taken<textarea required rows={3} value={outcome.action} onChange={(event) => setOutcome({ ...outcome, action: event.target.value })}/></label>
+          {diagnosis?.decision === 'accepted' && <label>Outcome type<select value={outcome.mode} onChange={(event) => {
+            const mode = event.target.value as 'manual' | 'recommendation'
+            setOutcome({ ...outcome, mode, cause: diagnosis.recommendation.cause, action: diagnosis.recommendation.action })
+          }}><option value="recommendation">Approved recommendation</option><option value="manual">Different action, manually recorded</option></select></label>}
+          <label>Confirmed cause<input required maxLength={128} readOnly={outcome.mode === 'recommendation'} value={outcome.cause} onChange={(event) => setOutcome({ ...outcome, cause: event.target.value })}/></label>
+          <label>Action taken<textarea required maxLength={256} readOnly={outcome.mode === 'recommendation'} rows={3} value={outcome.action} onChange={(event) => setOutcome({ ...outcome, action: event.target.value })}/></label>
           <label>Observed result<select value={outcome.result} onChange={(event) => setOutcome({ ...outcome, result: event.target.value as 'worked' | 'failed' })}><option value="worked">Worked</option><option value="failed">Failed</option></select></label>
           <label>Notes<textarea rows={3} value={outcome.notes} onChange={(event) => setOutcome({ ...outcome, notes: event.target.value })}/></label>
           {outcome.mode === 'manual' && <label>Reason for recording a manual outcome<textarea required minLength={10} maxLength={1000} rows={3} value={outcome.reason} onChange={(event) => setOutcome({ ...outcome, reason: event.target.value })}/></label>}

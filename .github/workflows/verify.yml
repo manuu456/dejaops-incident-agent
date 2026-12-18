@@ -1,0 +1,70 @@
+name: Validate release candidate
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  local-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: python -m pip install -r backend/requirements-dev.txt -r backend/requirements-deploy.txt
+      - run: npm ci
+      - run: npm run build
+      - run: python -m pytest backend/tests -q
+      - run: npm run lint
+      - run: docker build -f docker/production.Dockerfile -t dejaops:ci .
+      - name: Smoke test the packaged application
+        shell: bash
+        run: |
+          container=$(docker run -d -p 127.0.0.1::8000 -e DATABASE_URL=sqlite:////tmp/dejaops-smoke.db dejaops:ci)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          endpoint="http://$(docker port "$container" 8000/tcp)"
+          if ! curl --fail --silent --show-error --max-time 5 --retry 15 --retry-all-errors --retry-delay 1 "$endpoint/api/ready"; then
+            docker logs "$container"
+            exit 1
+          fi
+          curl --fail --silent --show-error "$endpoint/" | grep -F 'DéjàOps'
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "$endpoint/api/incidents")
+          test "$status" = 401
+      - run: az bicep build --file infra/azure/main.bicep
+  postgres-migration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: dejaops_test
+          POSTGRES_USER: migration_ci
+          POSTGRES_PASSWORD: disposable-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U migration_ci -d dejaops_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://migration_ci:disposable-ci-only@localhost:5432/dejaops_test
+      DEMO_MODE: 'false'
+      SCHEMA_AUTO_CREATE: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r backend/requirements-deploy.txt -r backend/requirements-dev.txt
+      - run: python -m alembic -c backend/alembic.ini upgrade head
+      - run: python -m alembic -c backend/alembic.ini upgrade head
+      - run: python -m alembic -c backend/alembic.ini check
+      - run: python -m pytest backend/tests/test_postgres_concurrency.py -q
+        env:
+          DEJAOPS_TEST_POSTGRES_URL: postgresql+psycopg://migration_ci:disposable-ci-only@localhost:5432/dejaops_test

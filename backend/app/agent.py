@@ -9,6 +9,8 @@ from .config import get_settings
 from .hindsight import hindsight
 from .llm import rank_hypotheses
 from .models import Action, AgentStep, Change, Check, Incident, IncidentStatus
+from .telemetry import read_azure_check, unavailable
+from .triage import build_triage
 
 
 MAX_TOOL_CALLS = 6
@@ -23,6 +25,7 @@ class DiagnosisResult:
     steps: list[dict]
     memory: dict
     tool_calls_used: int
+    triage: dict | None = None
 
 
 def _scorecard(db: Session, service: str, cause: str) -> dict:
@@ -83,16 +86,31 @@ _DEMO_READINGS = {
     ("INC-3002", "Lookalike payment timeout", "redis_memory_usage"): "memory=96%; evictions=1,204/min",
 }
 
+DEFAULT_HYPOTHESES = (
+    {"cause": "service_dependency_failure", "confidence": 55},
+    {"cause": "resource_exhaustion", "confidence": 38},
+    {"cause": "configuration_error", "confidence": 30},
+)
 
-def _read_check(name: str, incident: Incident, demo_mode: bool) -> dict:
+
+def fallback_hypotheses(service: str, evidence: str) -> list[dict]:
+    return _rank_known_causes(service, evidence) or [dict(item) for item in DEFAULT_HYPOTHESES]
+
+
+async def _read_check(name: str, incident: Incident, settings) -> dict:
     reading = None
-    if demo_mode and incident.service == "payment-api":
+    if settings.demo_mode and incident.service == "payment-api":
         reading = _DEMO_READINGS.get((incident.display_id, incident.title, name))
+    if not reading:
+        if settings.demo_mode:
+            return unavailable(name)
+        return await read_azure_check(name, incident.service, incident.environment, settings)
     return {
         "name": name,
-        "result": reading or "Verified telemetry is unavailable",
-        "source": "simulation" if reading else "unavailable",
+        "result": reading,
+        "source": "simulation",
         "read_only": True,
+        "condition_met": "50/50" in reading or "96%" in reading,
     }
 
 
@@ -124,7 +142,8 @@ async def diagnose(db: Session, incident: Incident, memory_enabled: bool) -> Dia
         tool_calls += 1
         remote_error = False
         try:
-            memories = await hindsight.recall(incident.service, incident.symptoms)
+            if not settings.demo_mode:
+                memories = await hindsight.recall(incident.service, incident.symptoms)
         except Exception:
             remote_error = True
             memories = []
@@ -132,25 +151,25 @@ async def diagnose(db: Session, incident: Incident, memory_enabled: bool) -> Dia
             memory_state = {"enabled": True, "source": "hindsight", "available": True, "message": "Hindsight recall active"}
         else:
             memories = _local_memories(db, incident)
-            configured = bool(settings.hindsight_url and settings.hindsight_api_key)
+            configured = bool(settings.hindsight_enabled and settings.hindsight_url and settings.hindsight_api_key)
             message = "Hindsight unavailable; using raw incident facts" if remote_error else (
-                "No Hindsight match; using raw incident facts" if configured else "Local demo memory"
+                "No Hindsight match; using raw incident facts" if configured else (
+                    "Local demo memory" if settings.demo_mode else "Local incident memory"
+                )
             )
             memory_state = {"enabled": True, "source": "local_facts", "available": bool(memories), "message": message}
         steps.append(_step("remember", "recall_incidents", {"service": incident.service}, {"count": len(memories), "source": memory_state["source"]}))
 
-    known = _rank_known_causes(incident.service, evidence_text)
+    known = None
+    baseline = fallback_hypotheses(incident.service, evidence_text)
     model_source = "deterministic"
-    if known is None:
+    if not settings.demo_mode:
         known = await rank_hypotheses(incident.service, incident.symptoms, incident.logs)
         if known:
-            model_source = "groq"
-        else:
-            known = [
-                {"cause": "service_dependency_failure", "confidence": 55},
-                {"cause": "resource_exhaustion", "confidence": 38},
-                {"cause": "configuration_error", "confidence": 30},
-            ]
+            model_source = settings.llm_provider
+    if not known:
+        known = baseline
+        if baseline == list(DEFAULT_HYPOTHESES):
             model_source = "saved_fallback"
     hypotheses = [dict(item) for item in known[:3]]
     steps.append(_step("hypothesize", "rank_causes", {"limit": 3}, {"causes": [h["cause"] for h in hypotheses], "source": model_source}))
@@ -160,28 +179,26 @@ async def diagnose(db: Session, incident: Incident, memory_enabled: bool) -> Dia
         "pool_usage" if first_cause == "db_pool_exhaustion" else "service_health"
     )
     tool_calls += 1
-    check = _read_check(first_check_name, incident, settings.demo_mode)
+    check = await _read_check(first_check_name, incident, settings)
     db.add(Check(incident_id=incident.id, name=check["name"], result=check["result"]))
     steps.append(_step("test", "run_check", {"name": check["name"]}, check))
 
     supported = False
-    if check["name"] == "pool_usage" and "50/50" in check["result"]:
+    if check["name"] in ("pool_usage", "redis_memory_usage") and check.get("condition_met") is True:
         supported = True
-    elif check["name"] == "redis_memory_usage" and "96%" in check["result"]:
-        supported = True
-    elif check["name"] == "pool_usage" and "has capacity" in check["result"]:
+    elif check["name"] == "pool_usage" and check.get("condition_met") is False:
         hypotheses = [
             {"cause": "redis_memory_pressure", "confidence": 79},
             {"cause": "worker_saturation", "confidence": 34},
-            {"cause": "db_pool_exhaustion", "confidence": 8, "status": "rejected"},
+            {"cause": "db_pool_exhaustion", "confidence": 8, "status": "rejected" if settings.demo_mode else "threshold_not_met"},
         ]
-        steps.append(_step("revise", "reject_hypothesis", {"cause": "db_pool_exhaustion"}, {"reason": check["result"]}))
+        steps.append(_step("revise", "reject_hypothesis" if settings.demo_mode else "check_alternative", {"cause": "db_pool_exhaustion"}, {"reason": check["result"]}))
         if tool_calls < MAX_TOOL_CALLS:
             tool_calls += 1
-            check = _read_check("redis_memory_usage", incident, settings.demo_mode)
+            check = await _read_check("redis_memory_usage", incident, settings)
             db.add(Check(incident_id=incident.id, name=check["name"], result=check["result"]))
             steps.append(_step("test", "run_check", {"name": check["name"]}, check))
-            supported = "96%" in check["result"]
+            supported = check.get("condition_met") is True
 
     cause = hypotheses[0]["cause"]
     hypotheses[0]["status"] = "supported" if supported else "not_enough_evidence"
@@ -215,18 +232,24 @@ async def diagnose(db: Session, incident: Incident, memory_enabled: bool) -> Dia
         )
     )
 
+    triage = None
     if not supported:
+        triage = build_triage([], baseline, incident.symptoms)
         status = "not_enough_evidence"
-        action = "Continue diagnosis; collect dependency latency, saturation, and recent-change evidence"
+        action = "Collect the suggested observations before confirming a cause"
     elif not memory_enabled:
         status = "limited_evidence"
         action = "Validate the observed saturation and review the service runbook before changing production"
     else:
         status = "supported"
-        action = worked_action or (
+        action = (worked_action if settings.demo_mode else None) or (
             "Increase database pool size with a staged rollout" if cause == "db_pool_exhaustion"
             else "Scale Redis memory and warm the highest-traffic keys"
         )
+        if not settings.demo_mode:
+            action = ("Correlate pool saturation with acquisition latency and verify the approved pool runbook"
+                      if cause == "db_pool_exhaustion" else
+                      "Correlate Redis memory pressure with evictions and verify the approved Redis runbook")
 
     evidence_ids = [str(memory.get("id")) for memory in memories if memory.get("id")][:3]
     if supported:
@@ -236,7 +259,7 @@ async def diagnose(db: Session, incident: Incident, memory_enabled: bool) -> Dia
         "status": status,
         "check": check,
         "action": action,
-        "evidence": evidence_ids or [f"check:{check['name']}"],
+        "evidence": evidence_ids,
         "record": scorecard,
         "avoid": failed_actions,
         "needs_approval": status == "supported",
@@ -255,5 +278,4 @@ async def diagnose(db: Session, incident: Incident, memory_enabled: bool) -> Dia
             input=json.dumps(item["input"]),
             output=json.dumps(item["output"]),
         ))
-    db.commit()
-    return DiagnosisResult(memories, hypotheses, check, recommendation, steps, memory_state, tool_calls)
+    return DiagnosisResult(memories, hypotheses, check, recommendation, steps, memory_state, tool_calls, triage)
