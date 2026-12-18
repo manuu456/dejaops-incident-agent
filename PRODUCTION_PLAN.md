@@ -51,4 +51,22 @@ The architect owns dependency order, interface decisions and the go/no-go checkl
 - Measure time to collect usable evidence, how often recommendations cite valid telemetry, and how often operators accept or reject them. Agree on targets and baseline each measure before launch.
 - Release requires authenticated browser flows, a verified real telemetry path, a tested PostgreSQL restore and rollback, customer data approval, and named on-call ownership.
 
+## Current execution status
+
+- Phase 1 implemented locally. Familiar login remains available for development; the Azure deployment uses Entra roles and authenticated ingress. Role-claim validation is covered by local contract tests, and the actual tenant sign-in and MFA remain staging checks.
+- Phase 2 implemented in code. Azure Monitor readings include resource and observation provenance. Stale readings block approval and subsequent approved outcome recording. Real service mappings and monitoring identity still require Azure access. Groq has been verified on synthetic reports, and early triage defaults to local rules.
+- Phase 3 deployment artifacts implemented. The private Azure Bicep template, same-origin production image, baseline and memory-delivery migrations, schema readiness checks, Hindsight outbox and retry worker are available. Bicep compilation and migrations against disposable PostgreSQL 16 are verified. Azure deployment, recovery rehearsal, shared throttling and alert delivery remain gates.
+- Phase 4 local regression and browser smoke verification performed. The PostgreSQL CI job commands passed locally against the same service image. Hosted CI and Azure staging verification remain open.
+- Phase 5 scoped to a single-organization Azure pilot. Customer onboarding and pilot evaluation require an approved Azure tenant and confirmed pilot service.
+
+The user selected Groq for open-weight model inference and confirmed Azure access is not yet available. The local development environment can continue using mock Azure responses and synthetic incidents. The deployment runbook is in [infra/azure/README.md](infra/azure/README.md).
+
+### Verification to close before pilot release
+
+1. Publish the workflow on an approved branch and verify the hosted GitHub Actions run. Local PostgreSQL 16 passed the initial migration, repeated upgrade, schema drift check and concurrent-resolution test.
+2. Run Azure template what-if against an approved subscription. Confirm HTTPS ingress, private DNS, Entra role assignment, MFA and account removal.
+3. Verify fresh and stale telemetry against the first authorized service. Confirm identity permissions and the configured metric and threshold with its owner.
+4. Evaluate initial and follow-up triage on a separate holdout set with incomplete or conflicting observations. The earlier replays used authored synthetic findings. Confirm that operators find the suggested checks useful on an approved pilot service.
+5. Validate alert delivery, a point-in-time database restore, revision rollback and the agreed pilot load before approving release.
+
 [OWASP Application Security Verification Standard](https://devguide.owasp.org/en/03-requirements/05-asvs/)

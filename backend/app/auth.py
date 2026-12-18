@@ -9,12 +9,14 @@ from threading import BoundedSemaphore, Lock
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import ForeignKey, String, DateTime, delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .config import get_settings
 from .db import Base, get_db
+from .identity import entra_principal
 
 
 Role = Literal["admin", "operator", "viewer"]
@@ -46,7 +48,7 @@ class LoginSession(Base):
 
 class LoginRequest(BaseModel):
     email: str = Field(min_length=3, max_length=254)
-    password: str = Field(min_length=1, max_length=256, repr=False)
+    password: SecretStr = Field(min_length=1, max_length=256)
 
 
 class UserResponse(BaseModel):
@@ -101,12 +103,33 @@ def require_browser_origin(request: Request) -> None:
 
 
 def current_user(request: Request, db: Session = Depends(get_db)) -> User:
+    settings = get_settings()
+    if settings.auth_provider == "entra":
+        principal = entra_principal(request, settings.entra_tenant_id, settings.entra_client_id)
+        user = db.get(User, principal.id)
+        if user is None:
+            user = User(id=principal.id, email=principal.email, password_hash="entra", role=principal.role)
+            db.add(user)
+        elif user.password_hash != "entra" or not user.active:
+            raise HTTPException(403, "Account is not available")
+        else:
+            user.email = principal.email
+            user.role = principal.role
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            # Never bind an Entra identity to a local or unrelated account by email.
+            raise HTTPException(403, "Account identity is already registered") from None
+        return user
+
     token_hash = _session_hash(request)
     if token_hash:
         user = db.scalar(
             select(User)
             .join(LoginSession)
-            .where(LoginSession.token_hash == token_hash, LoginSession.expires_at > _now(), User.active.is_(True))
+            .where(LoginSession.token_hash == token_hash, LoginSession.expires_at > _now(), User.active.is_(True),
+                   User.password_hash != "entra")
         )
         if user is not None:
             return user
@@ -139,12 +162,20 @@ def _reserve_login_attempt(request: Request) -> None:
 router = APIRouter(prefix="/auth")
 
 
+@router.get("/config")
+def auth_config():
+    return {"provider": get_settings().auth_provider}
+
+
 @router.post("/login", response_model=UserResponse, dependencies=[Depends(require_browser_origin)])
 def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    if get_settings().auth_provider != "local":
+        raise HTTPException(403, "Use Microsoft Entra sign-in")
     _reserve_login_attempt(request)
     try:
         user = db.scalar(select(User).where(User.email == payload.email.strip().casefold()))
-        valid_password = _validate_password(user, payload.password)
+        valid_password = _validate_password(user if user and user.password_hash != "entra" else None,
+                                            payload.password.get_secret_value())
     finally:
         _LOGIN_SLOTS.release()
     if not valid_password or user is None or not user.active:
@@ -176,6 +207,8 @@ def me(user: User = Depends(current_user)):
 
 @router.post("/logout", status_code=204, dependencies=[Depends(require_browser_origin)])
 def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    if get_settings().auth_provider != "local":
+        raise HTTPException(409, "Sign out through /.auth/logout")
     token_hash = _session_hash(request)
     if token_hash:
         db.execute(delete(LoginSession).where(LoginSession.token_hash == token_hash))

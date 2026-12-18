@@ -24,6 +24,20 @@ async function request(path: string, options: RequestInit = {}) {
 }
 
 export type Account = { id: string; email: string; role: 'admin' | 'operator' | 'viewer' }
+export type AuthProvider = 'local' | 'entra'
+
+export type Activity = {
+  id: number
+  event: 'approve' | 'resolve'
+  actor: string
+  mode: string | null
+  decision: string | null
+  result: string | null
+  cause: string | null
+  action: string | null
+  reason: string | null
+  created_at: string
+}
 
 export type ApiIncident = {
   id: string
@@ -32,18 +46,38 @@ export type ApiIncident = {
   environment: string
   title: string
   symptoms: string
-  logs: string
   status: string
   cause: string | null
   created_at: string
 }
 
+export type IncidentSummary = { open: number; investigating: number; resolved: number; total: number }
+export type IncidentStatusFilter = 'open' | 'investigating' | 'resolved'
+type IncidentListOptions = { limit?: number; offset?: number; status?: IncidentStatusFilter; q?: string }
+
+type TriageCheck = {
+  title: string
+  instructions: string
+  distinguishes: Array<{ cause: string; signal: string }>
+}
+
+export type DiagnosisTriage = {
+  shortlist: Array<{ cause: string }>
+  next_check: TriageCheck
+  follow_up_check?: TriageCheck
+}
+
 export type Diagnosis = {
   recommendation_id?: string
   decision?: 'accepted' | 'rejected' | null
+  triage?: DiagnosisTriage | null
   memories: Array<Record<string, unknown>>
   hypotheses: Array<{ cause: string; confidence: number; status?: string }>
-  check: { name: string; result: string; source: 'simulation' | 'unavailable' }
+  check: {
+    name: string; result: string; source: 'simulation' | 'unavailable' | 'azure_monitor'
+    observed_at?: string; resource_id?: string; metric_namespace?: string; metric_name?: string
+    threshold?: number; value?: number; unit?: string; condition_met?: boolean
+  }
   recommendation: {
     cause: string
     status: string
@@ -63,11 +97,24 @@ export type Diagnosis = {
 }
 
 export const api = {
+  authConfig: (signal?: AbortSignal) => request('/auth/config', { signal }) as Promise<{ provider: AuthProvider }>,
   me: (signal?: AbortSignal) => request('/auth/me', { signal }) as Promise<Account>,
   login: (email: string, password: string) =>
     request('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }) as Promise<Account>,
   logout: () => request('/auth/logout', { method: 'POST' }) as Promise<void>,
-  listIncidents: (signal?: AbortSignal) => request('/incidents', { signal }) as Promise<ApiIncident[]>,
+  listIncidents: (options: IncidentListOptions = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams({
+      limit: String(options.limit ?? 50), offset: String(options.offset ?? 0),
+    })
+    if (options.status) params.set('status', options.status)
+    if (options.q?.trim()) params.set('q', options.q.trim())
+    return request(`/incidents?${params}`, { signal }) as Promise<ApiIncident[]>
+  },
+  incidentSummary: (signal?: AbortSignal) => request('/incidents/summary', { signal }) as Promise<IncidentSummary>,
+  getIncident: (id: string, signal?: AbortSignal) =>
+    request(`/incidents/${encodeURIComponent(id)}`, { signal }) as Promise<ApiIncident>,
+  activity: (id: string, signal?: AbortSignal) =>
+    request(`/incidents/${encodeURIComponent(id)}/activity`, { signal }) as Promise<Activity[]>,
   createIncident: (payload: {
     service: string
     environment: string
@@ -88,7 +135,7 @@ export const api = {
   decision: (id: string, payload: { decision: 'accepted' | 'rejected'; recommendation: string; cause: string; recommendation_id?: string }) =>
     request(`/incidents/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify(payload) }),
   resolve: (id: string, payload: {
-    cause: string; action: string; result: 'worked' | 'failed'; notes: string; mode?: 'manual'; reason?: string
+    cause: string; action: string; result: 'worked' | 'failed'; notes: string; mode?: 'manual' | 'approved'; reason?: string; recommendation_id?: string
   }) => request(`/incidents/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: JSON.stringify(payload) }) as
     Promise<{ status: string; memory_message?: string }>,
 }

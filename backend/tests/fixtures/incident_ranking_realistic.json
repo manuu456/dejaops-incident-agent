@@ -1,0 +1,62 @@
+[
+  {
+    "case_id": "DB01", "service": "invoice-api", "expected": "db_pool_exhaustion",
+    "symptoms": "At 14:04 UTC invoice write p99 rose from 220 ms to 6 s after traffic doubled. Redis time rose slightly and app CPU stayed at 31%. Traces spend most of the delay before SQL begins. All 24 app connections are checked out, 47 requests are waiting to borrow one, and statements complete quickly once assigned a connection.",
+    "label_basis": "The delay accumulates at the application connection pool; executing statements remain fast."
+  },
+  {
+    "case_id": "DB02", "service": "shipment-status", "expected": "db_pool_exhaustion",
+    "symptoms": "After a canary increased request fan-out, shipment status started returning 503s. PostgreSQL CPU remains 28% despite an unrelated storage alert. The SQL client on affected pods shows zero idle slots and climbing acquisition wait. Queries complete normally after obtaining a slot. Reducing fan-out restores availability.",
+    "label_basis": "Availability follows connection acquisition pressure rather than host saturation."
+  },
+  {
+    "case_id": "RE01", "service": "catalog-edge", "expected": "redis_memory_pressure",
+    "symptoms": "After a full catalog refresh, origin database traffic increased and p95 rose to 1.9 s. Key-value hit rate fell from 94% to 37%. Redis bytes used flatten close to the configured cap while evicted keys climb to 9,000 per minute. Individual SQL statements remain fast and app worker occupancy stays flat.",
+    "label_basis": "Eviction at the Redis ceiling explains the hit-rate drop and secondary origin traffic."
+  },
+  {
+    "case_id": "RE02", "service": "session-api", "expected": "redis_memory_pressure",
+    "symptoms": "Intermittent sessions disappear as new sessions are created. Cookie TTLs remain unchanged, Redis command latency is low, and app CPU is steady. Used memory stays within 2% of max, evictions track the missing sessions, and session retention returns after splitting the keyspace across a second shard.",
+    "label_basis": "Evictions correlate with missing sessions and adding capacity reverses the symptom."
+  },
+  {
+    "case_id": "WO01", "service": "report-render", "expected": "worker_saturation",
+    "symptoms": "Interactive reports stall even though node CPU averages 45%. A separate dashboard shows mild Redis latency, but database acquisition and Redis command times are normal on affected traces. All 12 renderer slots are occupied by large PDFs and the oldest queued job exceeds 90 seconds. Increasing renderer slots drains the queue.",
+    "label_basis": "The renderer concurrency cap is reached and expanding it clears the queue."
+  },
+  {
+    "case_id": "WO02", "service": "webhook-relay", "expected": "worker_saturation",
+    "symptoms": "Webhook delivery age rises during a replay while host memory, database connections and receiving endpoint latency stay normal. The executor has exactly 32 tasks in flight, equal to its configured parallelism cap, with 4,500 queued. Pausing replay frees slots and restores the SLO.",
+    "label_basis": "Replay occupies executor slots, starving ordinary deliveries."
+  },
+  {
+    "case_id": "DE01", "service": "profile-api", "expected": "service_dependency_failure",
+    "symptoms": "Profile edits return 502 in two regions while local CPU, memory and SQL latency stay at baseline. A cache rebuild just finished, but only edits that call address validation fail. Independent clients also receive 503 from that upstream, and editing recovers when the upstream endpoint comes back.",
+    "label_basis": "An independent upstream failure reproduces and recovers across regions."
+  },
+  {
+    "case_id": "DE02", "service": "notification-router", "expected": "service_dependency_failure",
+    "symptoms": "Messages remain pending for one outbound carrier. Local worker and DB utilization are steady and messages to two other carriers complete. An independent check of the same carrier endpoint returns intermittent 504s from both regions. Switching to the backup carrier clears the backlog.",
+    "label_basis": "The failing carrier is the only shared dependency for the affected deliveries."
+  },
+  {
+    "case_id": "RS01", "service": "media-transcode", "expected": "resource_exhaustion",
+    "symptoms": "A codec rollout coincides with 504s and a growing worker backlog. Workers show increasing resident memory then terminate near their 768 MiB cgroup limit with OOMKilled events. Redis and Postgres remain healthy. Lifting the memory limit stops the restarts under identical traffic.",
+    "label_basis": "Container memory exhaustion is the immediate failure mechanism."
+  },
+  {
+    "case_id": "RS02", "service": "export-service", "expected": "resource_exhaustion",
+    "symptoms": "Export jobs fail during temporary file creation. A database connection alarm clears without restoring exports, and the volume shows 20 GB free. The temporary filesystem shows zero free inodes after a surge of small chunk files. Removing expired chunks immediately restores exports.",
+    "label_basis": "Inode exhaustion blocks creation even with free disk bytes."
+  },
+  {
+    "case_id": "CF01", "service": "billing-api", "expected": "configuration_error",
+    "symptoms": "Errors start when the latest region rollout receives traffic. Cache hit rate dips briefly, but failures occur only on pods from the new revision. These pods point to the sandbox payment endpoint because a deployment flag overrides the production default. Correcting the flag restores traffic.",
+    "label_basis": "Incorrect deployment configuration directs healthy client requests to the wrong destination."
+  },
+  {
+    "case_id": "CF02", "service": "shipment-events", "expected": "configuration_error",
+    "symptoms": "Event consumers become idle after a rollout while the broker remains healthy. Consumer lag is flat for the new deployment, suggesting traffic dropped. The new revision listens to shipment.status.dev while the production topic accumulates events. Restoring the production topic name resumes consumption.",
+    "label_basis": "The deployed subscription topic is incorrect and restoring it recovers processing."
+  }
+]

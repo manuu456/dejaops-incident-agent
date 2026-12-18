@@ -1,0 +1,62 @@
+[
+  {
+    "case_id": "E01", "service": "invoice-api", "expected": "db_pool_exhaustion",
+    "symptoms": "Invoice creation p99 is up to 8 seconds in two regions. Some retries succeed. Read-only invoice pages are mostly responsive. A traffic increase and cache refresh preceded the alert. We do not have dependency spans or client connection data yet.",
+    "label_basis": "Later, all 24 client slots were busy with 51 acquisition waiters while SQL execution latency stayed flat. Reducing fan-out restored the baseline."
+  },
+  {
+    "case_id": "E02", "service": "catalog-edge", "expected": "redis_memory_pressure",
+    "symptoms": "After a catalog refresh, category pages are intermittently returning 503s. Search looks normal. Origin reads and p95 are rising together. The cache dashboard briefly showed a lower hit rate, but eviction and occupancy data have not arrived.",
+    "label_basis": "Redis reached its configured memory ceiling and evictions increased. Smaller refresh batches restored hit rate and latency."
+  },
+  {
+    "case_id": "E03", "service": "report-render", "expected": "worker_saturation",
+    "symptoms": "Reports accepted in the last 15 minutes are still pending. Submissions return 202 promptly and node CPU is 45%. There was a brief Redis alert. Queue age is growing, and we do not have slot utilization or worker timings.",
+    "label_basis": "All 12 renderer slots were held by long-running exports. Freeing slots drained the queue while dependency metrics stayed steady."
+  },
+  {
+    "case_id": "E04", "service": "profile-api", "expected": "service_dependency_failure",
+    "symptoms": "Profile updates are failing intermittently in two regions while reads succeed. The last code deploy was yesterday. A cache rebuild finished around the alert. The error says upstream timeout, and tracing is unavailable.",
+    "label_basis": "Independent calls to address validation returned 503. Updates recovered when the provider recovered, without local changes."
+  },
+  {
+    "case_id": "E05", "service": "export-service", "expected": "resource_exhaustion",
+    "symptoms": "Small reports finish but overnight exports fail after several minutes. The logs say temporary file creation failed, without an error code. The volume dashboard shows 20 GB free. A DB alert earlier in the shift has cleared.",
+    "label_basis": "The temporary filesystem ran out of inodes. Removing abandoned chunks restored exports."
+  },
+  {
+    "case_id": "E06", "service": "billing-api", "expected": "configuration_error",
+    "symptoms": "Payment confirmations began returning 502s around a regional rollout. Retries sometimes work. Checkout latency is uneven across pods. Cache health and provider status have not been checked.",
+    "label_basis": "A new revision used a sandbox provider endpoint due to an environment override. Fixing the flag restored service."
+  },
+  {
+    "case_id": "E07", "service": "quote-api", "expected": "db_pool_exhaustion",
+    "symptoms": "09:03 UTC. Quote submission p95 rose from 240 ms to 2.8 s in both zones during the morning traffic ramp. Reads and health checks are normal. Logs say request deadline exceeded. There are no traces for affected writes, and dependency dashboards are still loading.",
+    "label_basis": "Stalled transactions held application pool slots. Connection acquisition accounted for the delay."
+  },
+  {
+    "case_id": "E08", "service": "catalog-feed", "expected": "redis_memory_pressure",
+    "symptoms": "10:41 UTC. Product cards are slow on several storefronts after a feed refresh. Edge hit rate is down and origin read volume is up. No elevated 5xx yet. Operators do not know whether traffic changed before the refresh. Cache counters are missing.",
+    "label_basis": "Redis reached its memory limit and evicted keys. Additional capacity restored the hit rate."
+  },
+  {
+    "case_id": "E09", "service": "ledger-jobs", "expected": "worker_saturation",
+    "symptoms": "03:20 UTC. Ledger activity is arriving on time, but report generation lags seven minutes. API latency and HTTP errors look normal. Backlog is rising in one queue. Worker and dependency charts have not been checked. Operations started a backfill earlier.",
+    "label_basis": "All executor slots were busy. Separating backfill from live work restored reporting."
+  },
+  {
+    "case_id": "E10", "service": "address-check", "expected": "service_dependency_failure",
+    "symptoms": "13:16 UTC. Address checks show an intermittent 4 percent 502 rate across two regions. Clients without address updates report no issues. The dependency panel is stale, and local exceptions have a generic gateway error. The recently changed client version appears on both healthy and failing requests.",
+    "label_basis": "The external validation endpoint failed independently of the app. Recovery tracked provider restoration."
+  },
+  {
+    "case_id": "E11", "service": "image-intake", "expected": "resource_exhaustion",
+    "symptoms": "17:32 UTC. Some large image uploads fail near the end, and some succeed on retry. Thumbnail reads are unaffected. No useful traces yet. Last hour's node summary looked normal. No rollout is visible in the incident channel.",
+    "label_basis": "Ephemeral storage ran out of inodes despite free bytes. Removing temporary files restored uploads."
+  },
+  {
+    "case_id": "E12", "service": "event-router", "expected": "configuration_error",
+    "symptoms": "11:48 UTC. Notifications to one customer segment are delayed shortly after the rollout window. Other segments look normal. Instances report healthy. Routing and vendor response logs have not been collected. Support saw similar symptoms during a prior carrier outage.",
+    "label_basis": "A production routing flag directed the segment to a retired topic. Rollback restored delivery."
+  }
+]

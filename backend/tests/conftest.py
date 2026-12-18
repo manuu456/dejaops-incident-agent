@@ -34,8 +34,23 @@ def client(database, monkeypatch):
         "HINDSIGHT_URL": "",
         "HINDSIGHT_API_KEY": "",
         "GROQ_API_KEY": "",
+        "LLM_PROVIDER": "disabled",
     }):
         from backend.app import auth, main
+
+    # Test collection may import application modules before the environment
+    # patch above. Override the shared cached settings for this fixture too.
+    for name, value in {
+        "demo_mode": True,
+        "schema_auto_create": True,
+        "auth_provider": "local",
+        "auth_cookie_secure": False,
+        "cors_origins": ORIGIN,
+        "hindsight_enabled": False,
+        "azure_monitor_enabled": False,
+        "llm_provider": "disabled",
+    }.items():
+        monkeypatch.setattr(main.settings, name, value)
 
     def get_test_db():
         with sessions() as db:
